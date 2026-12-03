@@ -2,7 +2,7 @@
   description = "SlackFeeder";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst";
     flake-utils.url = "github:numtide/flake-utils";
     pyproject-nix = {
       url = "github:pyproject-nix/pyproject.nix";
@@ -21,93 +21,107 @@
     };
   };
 
-  outputs = {
-    self,
-    nixpkgs,
-    flake-utils,
-    pyproject-nix,
-    uv2nix,
-    pyproject-build-systems,
-  }:
-    flake-utils.lib.eachDefaultSystem (system: let
-      inherit (nixpkgs) lib;
-      pkgs = nixpkgs.legacyPackages.${system};
+  outputs =
+    {
+      self,
+      nixpkgs,
+      flake-utils,
+      pyproject-nix,
+      uv2nix,
+      pyproject-build-systems,
+    }:
+    flake-utils.lib.eachDefaultSystem (
+      system:
+      let
+        inherit (nixpkgs) lib;
+        pkgs = nixpkgs.legacyPackages.${system};
 
-      workspace = uv2nix.lib.workspace.loadWorkspace {workspaceRoot = ./.;};
+        workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
 
-      overlay = lib.composeManyExtensions [
-        (workspace.mkPyprojectOverlay {
-          sourcePreference = "wheel";
-        })
-        (final: prev: {
-          # These packages ship a legacy setup.py without declaring their build
-          # system, so uv2nix has to be told about setuptools explicitly.
-          feedgen = prev.feedgen.overrideAttrs (old: {
-            nativeBuildInputs =
-              (old.nativeBuildInputs or [])
-              ++ final.resolveBuildSystem {
-                setuptools = [];
-              };
-          });
-          slacker = prev.slacker.overrideAttrs (old: {
-            nativeBuildInputs =
-              (old.nativeBuildInputs or [])
-              ++ final.resolveBuildSystem {
-                setuptools = [];
-              };
-          });
-        })
-      ];
+        overlay = lib.composeManyExtensions [
+          (workspace.mkPyprojectOverlay {
+            sourcePreference = "wheel";
+          })
+          (final: prev: {
+            # These packages ship a legacy setup.py without declaring their build
+            # system, so uv2nix has to be told about setuptools explicitly.
+            feedgen = prev.feedgen.overrideAttrs (old: {
+              nativeBuildInputs =
+                (old.nativeBuildInputs or [ ])
+                ++ final.resolveBuildSystem {
+                  setuptools = [ ];
+                };
+            });
+            slacker = prev.slacker.overrideAttrs (old: {
+              nativeBuildInputs =
+                (old.nativeBuildInputs or [ ])
+                ++ final.resolveBuildSystem {
+                  setuptools = [ ];
+                };
+            });
+          })
+        ];
 
-      editableOverlay = workspace.mkEditablePyprojectOverlay {
-        root = "$REPO_ROOT";
-      };
-
-      pythonSet =
-        (pkgs.callPackage pyproject-nix.build.packages {
-          python = pkgs.python3;
-        }).overrideScope (lib.composeManyExtensions [
-          pyproject-build-systems.overlays.wheel
-          overlay
-        ]);
-
-      inherit (pkgs.callPackages pyproject-nix.build.util {}) mkApplication;
-    in {
-      formatter = pkgs.alejandra;
-
-      packages = {
-        slackfeeder = mkApplication {
-          venv = pythonSet.mkVirtualEnv "slackfeeder-env" workspace.deps.default;
-          package = pythonSet.slackfeeder;
+        editableOverlay = workspace.mkEditablePyprojectOverlay {
+          root = "$REPO_ROOT";
         };
-        default = self.packages.${system}.slackfeeder;
-      };
 
-      devShells.default = let
-        editablePythonSet = pythonSet.overrideScope editableOverlay;
-        virtualenv = editablePythonSet.mkVirtualEnv "slackfeeder-dev-env" workspace.deps.all;
+        pythonSet =
+          (pkgs.callPackage pyproject-nix.build.packages {
+            python = pkgs.python3;
+          }).overrideScope
+            (
+              lib.composeManyExtensions [
+                pyproject-build-systems.overlays.wheel
+                overlay
+              ]
+            );
+
+        inherit (pkgs.callPackages pyproject-nix.build.util { }) mkApplication;
       in
-        pkgs.mkShell {
-          packages = [virtualenv pkgs.uv];
-          env = {
-            UV_NO_SYNC = "1";
-            UV_PYTHON = editablePythonSet.python.interpreter;
-            UV_PYTHON_DOWNLOADS = "never";
+      {
+        formatter = pkgs.alejandra;
+
+        packages = {
+          slackfeeder = mkApplication {
+            venv = pythonSet.mkVirtualEnv "slackfeeder-env" workspace.deps.default;
+            package = pythonSet.slackfeeder;
           };
-          shellHook = ''
-            unset PYTHONPATH
-            export REPO_ROOT=$(git rev-parse --show-toplevel)
-          '';
+          default = self.packages.${system}.slackfeeder;
         };
-    })
+
+        devShells.default =
+          let
+            editablePythonSet = pythonSet.overrideScope editableOverlay;
+            virtualenv = editablePythonSet.mkVirtualEnv "slackfeeder-dev-env" workspace.deps.all;
+          in
+          pkgs.mkShell {
+            packages = [
+              virtualenv
+              pkgs.uv
+            ];
+            env = {
+              UV_NO_SYNC = "1";
+              UV_PYTHON = editablePythonSet.python.interpreter;
+              UV_PYTHON_DOWNLOADS = "never";
+            };
+            shellHook = ''
+              unset PYTHONPATH
+              export REPO_ROOT=$(git rev-parse --show-toplevel)
+            '';
+          };
+      }
+    )
     // {
-      nixosModules.default = {
-        config,
-        lib,
-        pkgs,
-        ...
-      }:
-        with lib; {
+      nixosModules.default =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        with lib;
+        {
           options.services.slackfeeder = {
             enable = mkEnableOption "Enable SlackFeeder service";
             package = mkOption {
@@ -206,9 +220,9 @@
 
             systemd.services.slackfeeder = {
               description = "Feed generated from Slack messages.";
-              after = ["network-online.target"];
-              wantedBy = ["multi-user.target"];
-              path = [config.services.slackfeeder.package];
+              after = [ "network-online.target" ];
+              wantedBy = [ "multi-user.target" ];
+              path = [ config.services.slackfeeder.package ];
               script = "slackfeeder";
               serviceConfig = {
                 ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
@@ -223,7 +237,7 @@
               group = "slackfeeder";
             };
             users.groups.slackfeeder = {
-              members = ["slackfeeder"];
+              members = [ "slackfeeder" ];
             };
           };
         };
