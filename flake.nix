@@ -1,14 +1,23 @@
 {
-  description = "Application packaged using poetry2nix";
+  description = "SlackFeeder";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    poetry2nix = {
-      url = "github:nix-community/poetry2nix";
+    pyproject-nix = {
+      url = "github:pyproject-nix/pyproject.nix";
       inputs.nixpkgs.follows = "nixpkgs";
-      inputs.flake-utils.follows = "flake-utils";
-      inputs.systems.follows = "flake-utils/systems";
+    };
+    uv2nix = {
+      url = "github:pyproject-nix/uv2nix";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    pyproject-build-systems = {
+      url = "github:pyproject-nix/build-system-pkgs";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.uv2nix.follows = "uv2nix";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
@@ -16,33 +25,80 @@
     self,
     nixpkgs,
     flake-utils,
-    poetry2nix,
+    pyproject-nix,
+    uv2nix,
+    pyproject-build-systems,
   }:
     flake-utils.lib.eachDefaultSystem (system: let
+      inherit (nixpkgs) lib;
       pkgs = nixpkgs.legacyPackages.${system};
-      inherit (poetry2nix.lib.mkPoetry2Nix {inherit pkgs;}) mkPoetryApplication mkPoetryEnv defaultPoetryOverrides overrides;
+
+      workspace = uv2nix.lib.workspace.loadWorkspace {workspaceRoot = ./.;};
+
+      overlay = lib.composeManyExtensions [
+        (workspace.mkPyprojectOverlay {
+          sourcePreference = "wheel";
+        })
+        (final: prev: {
+          # These packages ship a legacy setup.py without declaring their build
+          # system, so uv2nix has to be told about setuptools explicitly.
+          feedgen = prev.feedgen.overrideAttrs (old: {
+            nativeBuildInputs =
+              (old.nativeBuildInputs or [])
+              ++ final.resolveBuildSystem {
+                setuptools = [];
+              };
+          });
+          slacker = prev.slacker.overrideAttrs (old: {
+            nativeBuildInputs =
+              (old.nativeBuildInputs or [])
+              ++ final.resolveBuildSystem {
+                setuptools = [];
+              };
+          });
+        })
+      ];
+
+      editableOverlay = workspace.mkEditablePyprojectOverlay {
+        root = "$REPO_ROOT";
+      };
+
+      pythonSet =
+        (pkgs.callPackage pyproject-nix.build.packages {
+          python = pkgs.python3;
+        }).overrideScope (lib.composeManyExtensions [
+          pyproject-build-systems.overlays.wheel
+          overlay
+        ]);
+
+      inherit (pkgs.callPackages pyproject-nix.build.util {}) mkApplication;
     in {
       formatter = pkgs.alejandra;
 
       packages = {
-        slackfeeder = mkPoetryApplication {
-          projectDir = self;
-          overrides = overrides.withDefaults (self: super: {
-            slacker = super.slacker.overridePythonAttrs (old: {
-              buildInputs = (old.buildInputs or []) ++ [super.setuptools];
-            });
-            aiohttp-basicauth = super.aiohttp-basicauth.overridePythonAttrs (old: {
-              buildInputs = (old.buildInputs or []) ++ [super.setuptools];
-            });
-          });
+        slackfeeder = mkApplication {
+          venv = pythonSet.mkVirtualEnv "slackfeeder-env" workspace.deps.default;
+          package = pythonSet.slackfeeder;
         };
         default = self.packages.${system}.slackfeeder;
       };
 
-      devShells.default = pkgs.mkShell {
-        inputsFrom = [self.packages.${system}.slackfeeder];
-        packages = [pkgs.poetry];
-      };
+      devShells.default = let
+        editablePythonSet = pythonSet.overrideScope editableOverlay;
+        virtualenv = editablePythonSet.mkVirtualEnv "slackfeeder-dev-env" workspace.deps.all;
+      in
+        pkgs.mkShell {
+          packages = [virtualenv pkgs.uv];
+          env = {
+            UV_NO_SYNC = "1";
+            UV_PYTHON = editablePythonSet.python.interpreter;
+            UV_PYTHON_DOWNLOADS = "never";
+          };
+          shellHook = ''
+            unset PYTHONPATH
+            export REPO_ROOT=$(git rev-parse --show-toplevel)
+          '';
+        };
     })
     // {
       nixosModules.default = {

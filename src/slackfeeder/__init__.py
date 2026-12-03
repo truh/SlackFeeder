@@ -77,7 +77,7 @@ def slack_history_to_feedgen(history):
 
 
 class CustomBasicAuth(BasicAuthMiddleware):
-    async def check_credentials(self, username, password):
+    async def check_credentials(self, username, password, request):
         try:
             stored_user, hash = (
                 CONFIG["Auth"]["htpasswd"]
